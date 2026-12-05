@@ -49,6 +49,21 @@ d.missing         # AttributeError
 d["missing"]      # KeyError
 ```
 
+Attribute access, item access and dotted paths can be mixed freely in one chain, for both
+reads and writes, because every node is an `AD`:
+
+```python
+d = AD({"a": {"b": {"c": 1}}})
+d.a["b"].c        # 1
+d["a"].b["c"]     # 1
+d.a["b.c"]        # 1
+d["a.b"].c        # 1
+d.a["b"].c = 2    # sets a.b.c
+d["a"].x = 3      # sets a.x
+```
+
+`CAD` accepts `/` as well: `c.svc["db/host"]`, `c["svc/db"].host`.
+
 Keys are coerced to `str`; `bytes` keys are decoded.
 
 ### Building and merging
