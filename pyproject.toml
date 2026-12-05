@@ -1,0 +1,19 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "attribute_dict"
+version = "1.0.2"
+description = "Attribute-accessible dictionary with dot-notation key access, nested keys, JSON serialization, and optional file/S3 persistence."
+requires-python = ">=3.10"
+authors = [{ name = "Atollogy" }]
+
+[project.urls]
+Repository = "https://bitbucket.org/at0l/attribute_dict"
+
+[tool.hatch.build.targets.wheel]
+only-include = ["attribute_dict.py"]
+
+[tool.hatch.build.targets.sdist]
+include = ["attribute_dict.py", "test_attribute_dict.py"]

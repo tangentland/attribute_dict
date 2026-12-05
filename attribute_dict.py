@@ -1,7 +1,16 @@
 #!/usr/bin/python3
+"""Attribute-accessible dictionary classes with dot-notation access, nested key support,
+JSON serialization, and optional file/S3 persistence.
+
+Provides two main classes:
+    AD  - Attribute Dict with dot-notation access and file persistence.
+    CAD - Consul Attribute Dict extending AD with slash-to-dot key normalization,
+          callback subscriptions, and S3 persistence.
+"""
 
 import collections
 import copy
+import functools
 from datetime import datetime, date, timedelta, timezone
 from fnmatch import fnmatch
 from functools import reduce, partial
@@ -14,14 +23,25 @@ import time
 import uuid
 
 class BaseBaseString(type):
+    """Metaclass that makes ``isinstance(x, basestring)`` work for both bytes and str."""
+
     def __instancecheck__(cls, instance):
         return isinstance(instance, (bytes, str))
 
     def __subclasshook__(cls, thing):
         # TODO: What should go here?
-        raise NotImplemented
+        raise NotImplementedError
 
 def with_metaclass(meta, *bases):
+    """Create a base class with a metaclass, compatible with Python 3.
+
+    Args:
+        meta: The metaclass to use.
+        *bases: Base classes.
+
+    Returns:
+        A temporary class that, when subclassed, applies *meta* as the metaclass.
+    """
     class metaclass(meta):
         __call__ = type.__call__
         __init__ = type.__init__
@@ -34,6 +54,7 @@ def with_metaclass(meta, *bases):
     return metaclass('temporary_class', None, {})
 
 class basestring(with_metaclass(BaseBaseString)):
+    """Python 2-style ``basestring`` for unified bytes/str type checking."""
     pass
 
 def _recursive_repr(item):
@@ -60,10 +81,26 @@ def _recursive_repr(item):
 
 
 def get_hash(item):
+    """Return an MD5 hex digest of *item*'s deterministic repr.
+
+    Args:
+        item: Any object supported by ``_recursive_repr``.
+
+    Returns:
+        A 32-character hex string.
+    """
     repr_ = _recursive_repr(item).encode('utf-8')
     return hashlib.md5(repr_).hexdigest()
 
 def get_hash_int(item):
+    """Return the integer form of ``get_hash(item)``.
+
+    Args:
+        item: Any object supported by ``_recursive_repr``.
+
+    Returns:
+        An integer derived from the MD5 hex digest.
+    """
     return int(get_hash(item), base=16)
 
 def escape_chars(text, chars):
@@ -123,43 +160,173 @@ def json_safe(obj):
 ########################################################################################################
 
 class Attribute_Dict_Exception(Exception):
+    """Base exception for attribute dict operations.
+
+    Attributes:
+        message: Human-readable error description.
+        payload: Optional dict-like payload with additional context.
+    """
+
     def __init__(self, message, payload=None):
         Exception.__init__(self)
         self.message = message
         self.payload = payload
 
     def to_dict(self):
+        """Return the exception as a dictionary including *message* and *payload* keys."""
         rv = dict(self.payload or ())
         rv["message"] = self.message
         return rv
 
 class Attribute_Dict_Error(Attribute_Dict_Exception):
+    """General error raised by attribute dict operations."""
+
     def __init__(self, message, payload=None):
         Attribute_Dict_Exception.__init__(self, message, payload)
 
+
+########################################################################################################
+# AD - nesting utility functions
+########################################################################################################
+
+def __deep_keys(d):
+    """Return a sorted list of all dot-separated key paths in nested dict *d*."""
+
+    def _dkeys(dk):
+        """Interior recursion function"""
+        dkvs = []
+        if not hasattr(dk, 'items'):
+            return dkvs
+        for _k, _v in dict.items(dk):
+            if _k == '__dict__':
+                dkvs.append(_k)
+            if isinstance(_k, bytes):
+                _k = _k.decode()
+            else:
+                _k = str(_k)
+            if hasattr(_v, 'items'):
+                dkvs.append(_k)
+                dkvs.extend([f'{_k}.{str(__K)}' for __K in _dkeys(_v)])
+            else:
+                dkvs.append(_k)
+        return sorted(dkvs)
+
+    if not hasattr(d, 'items'):
+        raise TypeError(f"Object of type {type(d)} does not support the dictionary protocol")
+
+    kvs = []
+    for k, v in dict.items(d):
+        if k == '__dict__':
+            kvs.append(k)
+        if isinstance(k, bytes):
+            k = k.decode()
+        else:
+            k = str(k)
+        if hasattr(v, 'items'):
+            kvs.append(k)
+            kvs.extend([f'{k}.{str(_K)}' for _K in _dkeys(v)])
+        else:
+            kvs.append(k)
+    return sorted(kvs)
+
+
+def __deep_items(d):
+    """Return a sorted list of ``(dotted_key, value)`` tuples for all leaves in nested dict *d*."""
+
+    def _ditems(di):
+        """Interior recursion function"""
+        dkvts = []
+        if not hasattr(di, 'items'):
+            return dkvts
+        for _k, _v in dict.items(di):
+            if _k == "__dict__":
+                dkvts.append((_k, _v))
+            if isinstance(_k, bytes):
+                _k = _k.decode()
+            else:
+                _k = str(_k)
+            if hasattr(_v, 'items'):
+                dkvts.append((_k, _v.__class__()))
+                dkvts.extend([(f'{_k}.{str(__K)}', __V) for __K, __V in _ditems(_v)])
+            else:
+                dkvts.append((_k, _v))
+        return sorted(dkvts, key=lambda x: x[0])
+
+    if not hasattr(d, 'items'):
+        raise TypeError(f"Object of type {type(d)} does not support the dictionary protocol")
+
+    kvts = []
+    for k, v in dict.items(d):
+        if k == "__dict__":
+            kvts.append((k, v))
+        if isinstance(k, bytes):
+            k = k.decode()
+        else:
+            k = str(k)
+        if hasattr(v, 'items'):
+            kvts.append((k, v.__class__()))
+            kvts.extend([(f'{k}.{str(_K)}', _V) for _K, _V in _ditems(v)])
+        else:
+            kvts.append((k, v))
+    return sorted(kvts, key=lambda x: x[0])
+
+
 def _to_x(d, tgt=None):
+    """Recursively convert *d* (and any nested dicts/lists) to type *tgt*.
+
+    Args:
+        d: The object to convert (dict, list, or scalar).
+        tgt: Target dict subclass (``AD``, ``CAD``, or ``dict``).
+
+    Returns:
+        A new object tree with all dict-like nodes converted to *tgt*.
+    """
     if isinstance(d, tgt):
         return d
-    if hasattr(d, 'items'):
+    elif hasattr(d, 'items'):
         td = tgt()
         for k, v in d.items():
+            if k == "__dict__":
+                td[k] = v
             if isinstance(k, bytes):
                 k = k.decode()
             else:
                 k = str(k)
             td[k] = _to_x(v, tgt=tgt)
         return td
-    elif isinstance(d, list) and d.__class__ == 'list':
+    elif isinstance(d, list) and d.__class__ is list:
         return [_to_x(v, tgt=tgt) for v in d]
     elif isinstance(d, bytes):
         return d.decode()
-    return d
+    else:
+        return d
+
 
 class AD(dict):
+    """Attribute-accessible dictionary with dot-notation key access and file persistence.
+
+    Supports nested key access via dot-separated strings (e.g. ``d["a.b.c"]`` or
+    ``d.a.b.c``), deep key/item iteration, JSON serialization, glob/regex key
+    retrieval, and optional file-based persistence.
+
+    Examples:
+        >>> d = AD({"a": {"b": 1}})
+        >>> d.a.b
+        1
+        >>> d["a.b"]
+        1
+    """
+
     meta = {}
     consul_value_sig = sorted(["CreateIndex", "ModifyIndex", "LockIndex", "Flags", "Key", "Value", "Session"])
 
     def __init__(self, *args, **kwargs):
+        """Initialize an AD, optionally from mappings, iterables, or kwargs.
+
+        Keyword Args:
+            persistTGT (str): File path for JSON persistence.
+            flush (bool): If True, zero the persistence file before loading.
+        """
         dict.__init__(self)
 
         if 'persistTGT' in kwargs:
@@ -171,17 +338,21 @@ class AD(dict):
         self.update(*args, **kwargs)
 
     def __add__(self, tgt):
+        """Return a new AD merging *self* and *tgt*."""
         tmp = AD(**self)
         tmp.update(tgt)
         return tmp
 
     def __iadd__(self, tgt):
-       self.update(tgt)
+        """Merge *tgt* into *self* in place."""
+        self.update(tgt)
 
     def __cmp__(self, other):
+        """Identity-based comparison (legacy Python 2 protocol)."""
         return id(self) == id(other)
 
     def __contains__(self, key):
+        """Check membership, supporting dot-separated nested keys."""
         try:
             if isinstance(key, bytes):
                 key = key.decode()
@@ -201,12 +372,14 @@ class AD(dict):
     has_key = __contains__
 
     def __delattr__(self, key):
+        """Delete attribute *key*, delegating to ``__delitem__``."""
         try:
             self.__delitem__(key)
         except:
             raise AttributeError(key)
 
     def __delitem__(self, key):
+        """Delete *key*, supporting dot-separated nested paths."""
         try:
             if isinstance(key, bytes):
                 key = key.decode()
@@ -221,16 +394,19 @@ class AD(dict):
             pass
 
     def __deepcopy__(self):
-        return AD(self.deep_items())
+        """Return a deep copy of this AD."""
+        return AD(AD._deep_items(self))
     copy = __deepcopy__
 
     def __getattr__(self, key):
+        """Attribute access delegating to ``__getitem__``."""
         try:
             return self.__getitem__(key)
         except:
             raise AttributeError(key)
 
     def __getitem__(self, key):
+        """Get *key*, supporting dot-separated nested paths (e.g. ``"a.b.c"``)."""
         try:
             if isinstance(key, bytes):
                 key = key.decode()
@@ -245,21 +421,28 @@ class AD(dict):
             raise KeyError(key)
 
     def __hash__(self):
+        """Return identity-based hash so AD instances can be used in sets."""
         return id(self)
 
     def __iter__(self):
+        """Iterate over top-level keys."""
         for k in self.keys():
             yield k
 
     def __setattr__(self, key, value):
+        """Attribute assignment delegating to ``__setitem__``."""
         self.__setitem__(key, value)
 
     def __setitem__(self, key, value):
+        """Set *key* to *value*, supporting dot-separated nested paths.
+
+        Intermediate AD nodes are created automatically when setting nested keys.
+        Plain dicts encountered along the path are converted to AD instances.
+        """
         if isinstance(key, bytes):
             key = key.decode()
         else:
             key = str(key)
-        value = _to_x(value, tgt=AD)
         if "." in key:
             path, key = key.split(".", 1)
             if isinstance(dict.setdefault(self, path, AD()), (AD, dict)):
@@ -269,45 +452,100 @@ class AD(dict):
                 dict.__setitem__(self, path, AD())
             dict.__getitem__(self, path).__setitem__(key, value)
         else:
+            value = _to_x(value, tgt=AD)
             dict.__setitem__(self, key, value)
 
     def __setstate__(self, state):
+        """Unpickle support: restore state from *state* dict."""
         self.update(state)
 
     def __myself__(self, me, params=None):
+        """Return (or create) the class-level metadata entry for instance *me*."""
         my_id = id(me)
         if my_id not in AD.meta:
             AD.meta[my_id] = {}
-            if params and isinstance(params (dict, AD)):
+            if params and isinstance(params, (dict, AD)):
                 AD.meta[my_id].update(params)
         return AD.meta[my_id]
 
     @staticmethod
     def _deep_items(d):
-        """Recursive item iterator"""
-        _items = []
+        """Return sorted ``(dotted_key, value)`` pairs for all leaves in *d*."""
+
+        def _ditems(di):
+            """Interior recursion function"""
+            dkvts = []
+            if not hasattr(di, 'items'):
+                return dkvts
+            for _k, _v in dict.items(di):
+                if _k == "__dict__":
+                    dkvts.append((_k, _v))
+                if isinstance(_k, bytes):
+                    _k = _k.decode()
+                else:
+                    _k = str(_k)
+                if hasattr(_v, 'items'):
+                    dkvts.append((_k, AD()))
+                    dkvts.extend([(f'{_k}.{str(__K)}', __V) for __K, __V in _ditems(_v)])
+                else:
+                    dkvts.append((_k, _v))
+            return sorted(dkvts, key=lambda x: x[0])
+
+        if not hasattr(d, 'items'):
+            raise TypeError(f"Object of type {type(d)} does not support the dictionary protocol")
+
+        kvts = []
         for k, v in dict.items(d):
             if k == "__dict__":
-                continue
-            if hasattr(v, 'items'):
-                _items.extend(
-                    [(f'{k}.{str(_k)}', _v) for _k, _v in AD._deep_items(v)]
-                )
+                kvts.append((k, v))
+            if isinstance(k, bytes):
+                k = k.decode()
             else:
-                _items.append((k, v))
-        return iter(sorted(_items, key=lambda x: x[0]))
+                k = str(k)
+            if hasattr(v, 'items'):
+                kvts.append((k, AD()))
+                kvts.extend([(f'{k}.{str(_K)}', _V) for _K, _V in _ditems(v)])
+            else:
+                kvts.append((k, v))
+        return sorted(kvts, key=lambda x: x[0])
 
     @staticmethod
     def _deep_keys(d):
-        """Recursive key iterator"""
-        kvs = []
+        """Return a sorted list of all dot-separated key paths in *d*."""
+
+        def _dkeys(dk):
+            """Interior recursion function"""
+            dkvs = []
+            if not hasattr(dk, 'items'):
+                return dkvs
+            for _k, _v in dict.items(dk):
+                if _k == '__dict__':
+                    dkvs.append(_k)
+                if isinstance(_k, bytes):
+                    _k = _k.decode()
+                else:
+                    _k = str(_k)
+                if hasattr(_v, 'items'):
+                    dkvs.append(_k)
+                    dkvs.extend([f'{_k}.{str(__K)}' for __K in _dkeys(_v)])
+                else:
+                    dkvs.append(_k)
+            return sorted(dkvs)
+
         if not hasattr(d, 'items'):
-            return []
+            raise TypeError(f"Object of type {type(d)} does not support the dictionary protocol")
+
+        kvs = []
         for k, v in dict.items(d):
+            if k == '__dict__':
+                kvs.append(k)
+            if isinstance(k, bytes):
+                k = k.decode()
+            else:
+                k = str(k)
             if hasattr(v, 'items'):
-                kvs.extend(
-                    [f'{k}.{str(_k)}' for _k in AD._deep_keys(v)]
-                )
+                kvs.append(k)
+                kvs.extend([f'{k}.{str(_K)}' for _K in _dkeys(v)])
             else:
                 kvs.append(k)
         return sorted(kvs)
@@ -318,6 +556,7 @@ class AD(dict):
 
     @staticmethod
     def _jvalue(value):
+        """Attempt to JSON-decode *value*; return it unchanged on failure."""
         try:
             if isinstance(value, bytes):
                 return json.loads(value.decode())
@@ -328,39 +567,48 @@ class AD(dict):
         except KeyError:
             print('Missing required key "Value"')
             return value
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as err:
             return value
 
     def as_dict(self):
+        """Return a plain ``dict`` copy (recursively converts nested ADs)."""
         return _to_x(self, tgt=dict)
 
     def clear(self):
+        """Remove all keys from this AD."""
         [dict.__delitem__(self, key) for key in self.keys()]
 
     def delete(self, key):
+        """Delete *key* (alias for ``del self[key]``)."""
         self.__delitem__(key)
 
     def deep_items(self):
+        """Return sorted ``(dotted_key, value)`` pairs for all leaves."""
         return AD._deep_items(self)
     deepItems = deep_items
 
     def deep_keys(self):
+        """Return a sorted list of all dot-separated key paths."""
         return AD._deep_keys(self)
     deepKeys = deep_keys
 
     def delete_keys(self, keys):
+        """Delete each key in *keys* from this AD."""
         for k in keys:
             self.delete(k)
 
     def dump(self, path):
+        """Write JSON representation to *path*, creating directories as needed."""
         os.system(f"mkdir -p {os.path.dirname(path)}")
         with open(path, 'w') as df:
             df.write(self.dumps())
 
     def dumps(self):
+        """Return a JSON string representation (alias for ``jstr()``)."""
         return self.jstr()
 
     def get(self, key, default=None):
+        """Return the value for *key*, or *default* if not present."""
         try:
             if default:
                 return self.setdefault(key, default=default)
@@ -372,25 +620,31 @@ class AD(dict):
             return None
 
     def items(self):
+        """Return top-level ``(key, value)`` pairs, excluding ``__dict__``."""
         return [(k, v) for k, v in dict.items(self) if k != "__dict__"]
 
     def iteritems(self):
+        """Yield ``(key, value)`` pairs (Python 2 compatibility)."""
         for k, v in self.items():
             yield (k, v)
 
     def iterkeys(self):
+        """Yield keys (Python 2 compatibility)."""
         return self.__iter__()
 
     def itervalues(self):
+        """Yield values (Python 2 compatibility)."""
         for _, v in self.items():
             yield v
 
     def jstr(self):
+        """Return a pretty-printed JSON string of this AD."""
         return self._json_safe()
     _for_json = jstr
     to_json = jstr
 
     def keys(self):
+        """Return a list of top-level keys."""
         return list(dict.keys(self))
 
     @staticmethod
@@ -416,11 +670,18 @@ class AD(dict):
             return t
 
     def pop(self, key):
+        """Remove *key* and return ``(key, value)``."""
         value = self.__getitem__(key)
         self.__delitem__(key)
         return (key, value)
 
     def retrieve(self, mkey, method='glob'):
+        """Return an AD of deep keys matching *mkey* via glob or regex.
+
+        Args:
+            mkey: Pattern to match against dot-separated deep keys.
+            method: ``'glob'`` (default) for fnmatch, ``'re'`` for regex.
+        """
         res = AD()
         if method == 're':
             rec = re.compile(mkey)
@@ -434,6 +695,7 @@ class AD(dict):
         return res
 
     def setdefault(self, key, default):
+        """Return ``self[key]`` if present, otherwise set it to *default* and return *default*."""
         try:
             return self.__getitem__(key)
         except KeyError:
@@ -474,9 +736,11 @@ class AD(dict):
                 pf.write(self.jstr())
 
     def to_dict(self):
+        """Return a plain ``dict`` copy (alias for ``as_dict()``)."""
         return _to_x(self, tgt=dict)
 
     def update(self, *args, **kwargs):
+        """Merge data from mappings, JSON strings/bytes, file paths, iterables, or kwargs."""
         items = []
         if args and len(args):
             for item in args:
@@ -501,24 +765,29 @@ class AD(dict):
                                 items.extend(list(json.load(fh).items()))
                     except json.JSONDecodeError:
                         pass
+                elif hasattr(item, 'deep_items'):
+                    items.extend(list(item.deep_items()))
                 elif hasattr(item, 'items'):
                     items.extend(list(item.items()))
-                elif hasattr(item, 'keys'):
-                    items.extend([(sk, item[sk]) for sk in item.keys()])
-                else:
+                elif isinstance(item, list) and all([isinstance(i, tuple) and len (i) == 2 for i in item]):
                     items.extend([e for e in item if len(e) == 2])
+                elif isinstance(item, tuple) and len(item) == 2:
+                    items.append(item)
 
         if len(kwargs):
             items += list(kwargs.items())
 
-        for key, value in [i for i in filter(None, items) if len(i) == 2]:
+        for key, value in [i for i in items if not isinstance(i, bool) and len(i) == 2 and i[0] is not None]:
             if hasattr(value, 'items') and len(value):
-                for sk, sv in value.items():
-                    self.__setitem__(f'{key}.{sk}', sv)
+                for k, v in value.items():
+                    self.__setitem__(f'{key}.{k}', v)
+            elif isinstance(value, list) and value.__class__ is list:
+                self.__setitem__(key, [_to_x(v, tgt=AD) for v in value])
             else:
                 self.__setitem__(key, value)
 
     def values(self):
+        """Return a list of top-level values."""
         return list(self.itervalues())
 
 # Mapping.register(AD)
@@ -607,6 +876,7 @@ class CAD(AD):
         self.update(*args)
 
     def __delitem__(self, key):
+        """Delete *key*, normalizing slashes to dots."""
         try:
             if isinstance(key, bytes):
                 key = key.decode()
@@ -627,12 +897,14 @@ class CAD(AD):
             pass
 
     def __getattr__(self, key):
+        """Attribute access delegating to ``__getitem__``."""
         try:
             return self.__getitem__(key)
         except:
             raise AttributeError(key)
 
     def __getitem__(self, key):
+        """Get *key*, normalizing slashes to dots for path-style access."""
         try:
             if isinstance(key, bytes):
                 key = key.decode()
@@ -653,9 +925,11 @@ class CAD(AD):
             raise KeyError(key)
 
     def __setattr__(self, key, value):
+        """Attribute assignment delegating to ``__setitem__``."""
         self.__setitem__(key, value)
 
     def __setitem__(self, key, value):
+        """Set *key* to *value*, normalizing slashes to dots and notifying subscribers."""
         myself = self.__myself__(self)
         if isinstance(key, bytes):
             key = key.decode()
@@ -684,14 +958,16 @@ class CAD(AD):
             self.__notify__(key, value)
 
     def __myself__(self, me, params=None):
+        """Return (or create) the CAD class-level metadata entry for instance *me*."""
         my_id = id(me)
         if my_id not in CAD.meta:
             CAD.meta[my_id] = AD(CAD.meta.default)
-            if params and isinstance(params (dict, AD, CAD)):
+            if params and isinstance(params, (dict, AD, CAD)):
                 CAD.meta[my_id].update(params)
         return CAD.meta[my_id]
 
     def __notify__(self, key, value):
+        """Invoke registered callbacks for *key* and the ``any`` wildcard."""
         myself = self.__myself__(self)
         for k in [any, key]:
             if k in myself['subscriptions']:
@@ -701,24 +977,29 @@ class CAD(AD):
 
     @staticmethod
     def _ckvSig(rec):
+        """Return True if *rec* looks like a Consul KV response record."""
         if hasattr(rec, "keys"):
             if len([k for k in rec.keys() if k in CAD.consul_value_sig]) >= 5 and "Key" in rec and "Value" in rec:
                 return True
         return False
 
     def delete(self, key):
+        """Delete *key*, normalizing slashes to dots."""
         key = key.replace('/', '.')
         super().delete(key)
 
     def get(self, key, default=None):
+        """Return the value for *key* (slash-normalized), or *default*."""
         key = key.replace('/', '.')
         super().get(key, default=default)
 
     def put(self, key, value):
+        """Set *key* to *value*, normalizing slashes to dots."""
         key = key.replace('/', '.')
         super().__setitem__(key, value)
 
     def register_callback(self, cb, key_path):
+        """Register callable *cb* to be invoked when *key_path* is set."""
         myself = self.__myself__(self)
         if key_path not in myself['subscriptions']:
             myself['subscriptions'][key_path] = [cb]
@@ -726,6 +1007,7 @@ class CAD(AD):
             myself['subscriptions'][key_path].append(cb)
 
     def remove_callback(self, key_path, cb):
+        """Remove *cb* from the subscriber list for *key_path*."""
         myself = self.__myself__(self)
         if myself:
             if key_path in myself['subscriptions']:
@@ -733,6 +1015,7 @@ class CAD(AD):
                     myself['subscriptions'][key_path].remove(cb)
 
     def replace(self, replacement):
+        """Clear all data and replace with *replacement*."""
         self.clear()
         self.update(replacement)
 
@@ -754,10 +1037,19 @@ class CAD(AD):
     setpersist = set_file_persistence
 
     def set_s3_mgr(self, s3_mgr):
+        """Set the shared S3 manager instance (only if not already set)."""
         if CAD.s3_mgr is None:
             CAD.s3_mgr = s3_mgr
 
     def set_s3_persistence(self, bucket=None, key=None, metadata={}, uri=None):
+        """Configure S3-based persistence and load existing data if present.
+
+        Args:
+            bucket: S3 bucket name.
+            key: S3 object key.
+            metadata: Dict of custom S3 metadata.
+            uri: Full ``s3://bucket/key`` URI (alternative to bucket+key).
+        """
         myself = self.__myself__(self)
         myself['persistence.mode'] = 's3'
         if bucket and key:
@@ -777,6 +1069,7 @@ class CAD(AD):
         self.s3_load()
 
     def s3_load(self):
+        """Load data from S3 using the configured persistence settings."""
         myself = self.__myself__(self)
         if CAD.s3_mgr:
             try:
@@ -807,6 +1100,7 @@ class CAD(AD):
                 self.sync_s3()
 
     def sync_file(self):
+        """Write JSON data to the configured file persistence path."""
         myself = self.__myself__(self)
         if myself.persistence.mode == 'file':
             os.system(f"mkdir -p {myself.persistence.file.dir}")
@@ -814,6 +1108,7 @@ class CAD(AD):
                 pme.write(self.jstr())
 
     def sync_s3(self, force=False):
+        """Write JSON data to S3. Only writes if no version exists yet, or *force* is True."""
         myself = self.__myself__(self)
         try:
             if myself.persistence.mode == 's3' and not myself.persistence.s3.version or force:
@@ -827,6 +1122,7 @@ class CAD(AD):
             raise Attribute_Dict_Exception(f"AD.persist exception {myself['s3_uri']}: {err}")
 
     def update(self, *args, **kwargs):
+        """Merge data from Consul KV records, mappings, JSON strings/bytes, or kwargs."""
         items = []
         if args and len(args):
             for item in args:
@@ -873,7 +1169,15 @@ class CAD(AD):
 
 
 ConsulAD = CAD
+"""Alias for :class:`CAD`."""
 
-to_ad = partial(_to_x, tgt=AD)
-to_cad = partial(_to_x, tgt=CAD)
-to_dict = partial(_to_x, tgt=dict)
+to_AD = functools.partial(_to_x, tgt=AD)
+"""Convert a nested structure to :class:`AD`."""
+
+to_CAD = functools.partial(_to_x, tgt=CAD)
+"""Convert a nested structure to :class:`CAD`."""
+
+to_DICT = functools.partial(_to_x, tgt=dict)
+"""Convert a nested structure to plain ``dict``."""
+
+
