@@ -282,7 +282,8 @@ def _to_x(d, tgt=None):
     Returns:
         A new object tree with all dict-like nodes converted to *tgt*.
     """
-    if isinstance(d, tgt):
+    # AD and CAD subclass dict, so for tgt=dict only an exact dict is already converted.
+    if type(d) is tgt or (tgt is not dict and isinstance(d, tgt)):
         return d
     elif hasattr(d, 'items'):
         td = tgt()

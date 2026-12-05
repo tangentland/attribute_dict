@@ -165,10 +165,12 @@ class TestToX:
         assert isinstance(result["a"], AD)
 
     def test_to_dict(self):
-        # AD is a dict subclass, so isinstance(ad, dict) is True and _to_x returns it as-is
-        ad = AD({"a": {"b": 1}})
+        ad = AD({"a": {"b": 1}, "l": [{"c": 2}]})
         result = _to_x(ad, tgt=dict)
-        assert isinstance(result, dict)
+        assert type(result) is dict
+        assert type(result["a"]) is dict
+        assert type(result["l"][0]) is dict
+        assert result == {"a": {"b": 1}, "l": [{"c": 2}]}
         # Converting a plain dict to dict returns it unchanged
         plain = {"a": {"b": 1}}
         assert _to_x(plain, tgt=dict) is plain
@@ -199,10 +201,14 @@ class TestModuleLevelConverters:
         assert isinstance(result, CAD)
 
     def test_to_DICT(self):
-        # AD is a dict subclass, so to_DICT returns it as-is (isinstance check)
-        ad = AD({"a": 1})
+        ad = AD({"a": {"b": 1}})
         result = to_DICT(ad)
-        assert isinstance(result, dict)
+        assert type(result) is dict
+        assert type(result["a"]) is dict
+
+    def test_to_AD_keeps_CAD(self):
+        c = CAD({"a": 1})
+        assert to_AD(c) is c
 
     def test_ConsulAD_is_CAD(self):
         assert ConsulAD is CAD
@@ -573,17 +579,26 @@ class TestADRetrieve:
 
 class TestADConversion:
     def test_as_dict(self):
-        # AD is a dict subclass; as_dict uses _to_x which sees isinstance(ad, dict) as True
         d = AD({"a": {"b": 1}})
         result = d.as_dict()
-        assert isinstance(result, dict)
+        assert type(result) is dict
+        assert type(result["a"]) is dict
         assert result["a"]["b"] == 1
+        result["a"]["b"] = 2
+        assert d.a.b == 1
 
     def test_to_dict(self):
-        d = AD({"a": 1})
+        d = AD({"a": {"b": 1}})
         result = d.to_dict()
-        assert isinstance(result, dict)
-        assert result["a"] == 1
+        assert type(result) is dict
+        assert type(result["a"]) is dict
+
+    def test_cad_as_dict(self):
+        c = CAD({"a": {"b": 1}})
+        result = c.as_dict()
+        assert type(result) is dict
+        assert type(result["a"]) is dict
+        assert result == {"a": {"b": 1}}
 
 
 class TestADJSON:
