@@ -1,7 +1,8 @@
 # attribute_dict
 
 A `dict` subclass you can read and write with dot notation, nested key paths, and JSON
-round-tripping, with optional persistence to a JSON file or S3.
+round-tripping, with optional persistence to a JSON file or S3. `AD` has been battle
+tested in production for over 10 years.
 
 ```python
 from attribute_dict import AD
@@ -201,6 +202,34 @@ as S3 object metadata and gets `tnumber` and `tstamp` timestamps if not given.
 - `hash(d)` is `id(d)`, so an `AD` can go in a set, but two equal `AD`s hash differently.
 - `copy()` is a deep copy.
 - `items()`, `keys()` and `values()` return lists.
+
+## Gotchas
+
+### Filenames and IP addresses as keys
+
+Every `.` in a key is a path separator, and in `CAD` so is every `/`. There is no escape. A
+filename or IP address used as a key is stored as nested nodes, not as one key:
+
+```python
+d = AD({"10.0.0.1": "web", "config.json": "/etc/app"})
+d["10.0.0.1"]     # 'web', so lookups look fine
+d.keys()          # ['10', 'config']
+d.jstr()          # {"10": {"0": {"0": {"1": "web"}}}, "config": {"json": "/etc/app"}}
+```
+
+This happens however the key gets in: the constructor, `update()`, assignment, `load()` and
+`loads()`, and plain dicts assigned as values. A lookup with the same key still works, but:
+
+- `keys()`, `len()`, iteration, `deep_keys()` and JSON output show the split path, not the
+  key you set. A JSON file with such keys does not round-trip.
+- Keys that share a prefix overwrite each other with no error. Setting `"app.log"` and then
+  `"app"` drops `app.log`. Setting `"10.0.0"` and then `"10.0.0.1"` replaces the value at
+  `10.0.0` with a node.
+- `CAD` also splits on `/` and drops empty segments, so `"/var/log/app.log"` is stored as
+  `var.log.app.log`.
+
+Encode such keys before you use them, for example `ip.replace(".", "_")`, or keep them as
+values in a list of records: `[{"ip": "10.0.0.1", "role": "web"}]`.
 
 ## Known issues
 
