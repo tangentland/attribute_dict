@@ -398,6 +398,27 @@ class TestADAdd:
         assert "y" not in a  # original unchanged
 
 
+class TestADIAdd:
+    def test_iadd_keeps_object(self):
+        a = AD({"x": 1})
+        orig = a
+        a += AD({"y": 2})
+        assert a is orig
+        assert a.x == 1
+        assert a.y == 2
+
+
+class TestADMetaLifetime:
+    def test_meta_dropped_on_gc(self, tmp_path):
+        import gc
+        d = AD(persistTGT=str(tmp_path / "p.json"), flush=True)
+        my_id = id(d)
+        assert my_id in AD.meta
+        del d
+        gc.collect()
+        assert my_id not in AD.meta
+
+
 class TestADHash:
     def test_hash_is_id(self):
         d = AD()
@@ -714,11 +735,20 @@ class TestCADInit:
         assert d.a == 1
 
     def test_nested(self):
-        # CAD.update calls super().__setitem__ which routes through AD.__setitem__,
-        # so nested dicts become AD (not CAD)
-        d = CAD({"a": {"b": 1}})
-        assert isinstance(d.a, AD)
-        assert d.a.b == 1
+        d = CAD({"a": {"b": {"c": 1}}})
+        assert isinstance(d.a, CAD)
+        assert isinstance(d.a.b, CAD)
+        assert d.a["b/c"] == 1
+
+    def test_kwargs(self):
+        d = CAD({"a": 1}, x=2)
+        assert d.a == 1
+        assert d.x == 2
+
+    def test_callback_not_fired_for_initial_data(self):
+        calls = []
+        CAD({"x": 1}, callback=(lambda k, v: calls.append(k), "x"))
+        assert calls == []
 
 
 class TestCADSlashNormalization:
@@ -789,12 +819,95 @@ class TestCADCallbacks:
         d["x"] = 1
         assert len(calls) == 1
 
+    def test_nested_path(self):
+        d = CAD()
+        calls = []
+        d.register_callback(lambda k, v: calls.append((k, v)), "a/b")
+        d["a/b"] = 1
+        d.a.b = 2  # set on the child node: the parent is not notified
+        d["a.b"] = 3
+        assert calls == [("a.b", 1), ("a.b", 3)]
+
+    def test_nested_path_ignores_tail_match(self):
+        d = CAD()
+        calls = []
+        d.register_callback(lambda k, v: calls.append(k), "b")
+        d["a/b"] = 1
+        assert calls == []
+
+    def test_fires_on_update_and_put(self):
+        d = CAD()
+        calls = []
+        d.register_callback(lambda k, v: calls.append((k, v)), "a.b")
+        d.update({"a": {"b": 1}})
+        d.put("a/b", 2)
+        assert calls == [("a.b", 1), ("a.b", 2)]
+
+    def test_wildcard(self):
+        calls = []
+        d = CAD(callback=lambda k, v: calls.append(k))
+        d["x"] = 1
+        d["p/q"] = 2
+        assert calls == ["x", "p.q"]
+
+    def test_remove_callback(self):
+        d = CAD()
+        calls = []
+
+        def cb(key, value):
+            calls.append(key)
+
+        d.register_callback(cb, "a/b")
+        d.remove_callback("a.b", cb)
+        d["a/b"] = 1
+        assert calls == []
+
+    def test_remove_missing_callback_no_error(self):
+        CAD().remove_callback("x", lambda k, v: None)
+
+    def test_new_object_does_not_inherit_callbacks(self):
+        import gc
+        calls = []
+        d = CAD()
+        d.register_callback(lambda k, v: calls.append(k), "z")
+        old_id = id(d)
+        del d
+        gc.collect()
+        assert str(old_id) not in CAD.meta
+        CAD()["z"] = 1
+        assert calls == []
+
+
+class TestCADContains:
+    def test_slash_and_dot(self):
+        d = CAD({"a": {"b": 1}})
+        assert "a/b" in d
+        assert "/a/b/" in d
+        assert "a.b" in d
+        assert d.has_key("a/b")
+
+    def test_missing(self):
+        d = CAD({"a": {"b": 1}})
+        assert "a/c" not in d
+        assert "x" not in d
+
 
 class TestCADPutDeleteGet:
     def test_put(self):
         d = CAD()
         d.put("a/b", 1)
         assert d.a.b == 1
+
+    def test_get(self):
+        d = CAD({"a": {"b": 1}})
+        assert d.get("a/b") == 1
+        assert d.get("a.b") == 1
+        assert d.get("a/missing") is None
+
+    def test_get_with_default(self):
+        d = CAD()
+        assert d.get("a/b", "fallback") == "fallback"
+        assert d.a.b == "fallback"
 
     def test_delete_slash(self):
         d = CAD({"a": {"b": 1, "c": 2}})

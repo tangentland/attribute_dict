@@ -21,6 +21,7 @@ import json
 import sys
 import time
 import uuid
+import weakref
 
 class BaseBaseString(type):
     """Metaclass that makes ``isinstance(x, basestring)`` work for both bytes and str."""
@@ -346,6 +347,7 @@ class AD(dict):
     def __iadd__(self, tgt):
         """Merge *tgt* into *self* in place."""
         self.update(tgt)
+        return self
 
     def __cmp__(self, other):
         """Identity-based comparison (legacy Python 2 protocol)."""
@@ -460,10 +462,15 @@ class AD(dict):
         self.update(state)
 
     def __myself__(self, me, params=None):
-        """Return (or create) the class-level metadata entry for instance *me*."""
+        """Return (or create) the class-level metadata entry for instance *me*.
+
+        The entry is dropped when *me* is garbage-collected, so a later object that
+        reuses the same ``id`` starts with fresh metadata.
+        """
         my_id = id(me)
         if my_id not in AD.meta:
             AD.meta[my_id] = {}
+            weakref.finalize(me, AD.meta.pop, my_id, None)
             if params and isinstance(params, (dict, AD)):
                 AD.meta[my_id].update(params)
         return AD.meta[my_id]
@@ -850,44 +857,53 @@ class CAD(AD):
     s3_mgr = None
 
     def __init__(self, *args, **kwargs):
+        """Initialize a CAD from mappings, Consul KV records, JSON, or kwargs.
+
+        Callbacks are registered after the initial data is loaded, so they do not fire
+        for it.
+        """
         AD.__init__(self)
-        myself = self.__myself__(self)
+        self.__myself__(self)
 
-        if len(kwargs):
-            if 'persistTGT' in kwargs:
-                self.set_file_persistence(kwargs['persistTGT'], flush=kwargs.get('flush'))
-                del kwargs['persistTGT']
-                if 'flush' in kwargs:
-                    del kwargs['flush']
-            if 's3_params' in kwargs:
-                self.set_s3_persistence(**kwargs['s3_params'])
-                del kwargs['s3_params']
-            if 'callbacks' in kwargs:
-                for cb, key_path in kwargs['callbacks']:
-                    self.register_callback(cb, key_path)
-                del kwargs['callbacks']
-            if 'callback' in kwargs:
-                if isinstance(kwargs['callback'], tuple):
-                    self.register_callback(kwargs['callback'][0], kwargs['callback'][1])
-                else:
-                    self.register_callback(kwargs['callback'], any)
-                del kwargs['callback']
+        if 'persistTGT' in kwargs:
+            self.set_file_persistence(kwargs.pop('persistTGT'), flush=kwargs.pop('flush', None))
+        if 's3_params' in kwargs:
+            self.set_s3_persistence(**kwargs.pop('s3_params'))
+        callbacks = list(kwargs.pop('callbacks', []))
+        if 'callback' in kwargs:
+            callback = kwargs.pop('callback')
+            callbacks.append(callback if isinstance(callback, tuple) else (callback, any))
 
-        self.update(*args)
+        self.update(*args, **kwargs)
+
+        for cb, key_path in callbacks:
+            self.register_callback(cb, key_path)
+
+    @staticmethod
+    def _norm_key(key):
+        """Return *key* as a dotted str: ``/`` becomes ``.`` and empty segments are dropped.
+
+        ``b"/a//b/"`` -> ``"a.b"``.
+        """
+        if isinstance(key, bytes):
+            key = key.decode()
+        else:
+            key = str(key)
+        return ".".join(seg for seg in key.replace("/", ".").split(".") if seg)
+
+    def __contains__(self, key):
+        """Check membership, accepting ``/`` or ``.`` as the path separator."""
+        try:
+            return AD.__contains__(self, CAD._norm_key(key))
+        except Exception:
+            return False
+
+    has_key = __contains__
 
     def __delitem__(self, key):
         """Delete *key*, normalizing slashes to dots."""
         try:
-            if isinstance(key, bytes):
-                key = key.decode()
-            else:
-                key = str(key)
-            key = key.replace("/", ".")
-            key = key.replace("..", ".")
-            if key[0] == ".":
-                key = key[1:]
-            if key[-1] == ".":
-                key = key[:-1]
+            key = CAD._norm_key(key)
             if "." in key:
                 path, key = key.split(".", 1)
                 del dict.__getitem__(self, path)[key]
@@ -906,16 +922,7 @@ class CAD(AD):
     def __getitem__(self, key):
         """Get *key*, normalizing slashes to dots for path-style access."""
         try:
-            if isinstance(key, bytes):
-                key = key.decode()
-            else:
-                key = str(key)
-            key = key.replace("/", ".")
-            key = key.replace("..", ".")
-            if key[0] == ".":
-                key = key[1:]
-            if key[-1] == ".":
-                key = key[:-1]
+            key = CAD._norm_key(key)
             if '.' in key:
                 path, key = key.split('.', 1)
                 return dict.__getitem__(self, path)[key]
@@ -929,51 +936,47 @@ class CAD(AD):
         self.__setitem__(key, value)
 
     def __setitem__(self, key, value):
-        """Set *key* to *value*, normalizing slashes to dots and notifying subscribers."""
-        myself = self.__myself__(self)
-        if isinstance(key, bytes):
-            key = key.decode()
-        else:
-            key = str(key)
-        key = key.replace("/", ".")
-        key = key.replace("..", ".")
-        if key[0] == ".":
-            key = key[1:]
-        if key[-1] == ".":
-            key = key[:-1]
+        """Set *key* to *value*, normalizing slashes to dots and notifying subscribers.
+
+        Subscribers registered for the full dotted path of *key* (and ``any``
+        subscribers) are called with ``(dotted_key, value)``.
+        """
+        full_key = CAD._norm_key(key)
         value = _to_x(value, tgt=CAD)
-        if "." in key:
-            path, key = key.split(".", 1)
-            if isinstance(dict.setdefault(self, path, CAD()), (AD, CAD, dict)):
-                if isinstance(dict.__getitem__(self, path), dict):
-                    dict.__setitem__(self, path,  _to_x(dict.__getitem__(self, path), tgt=CAD))
+        if "." in full_key:
+            path, rest = full_key.split(".", 1)
+            if isinstance(dict.get(self, path), dict):
+                if not isinstance(dict.__getitem__(self, path), CAD):
+                    dict.__setitem__(self, path, _to_x(dict.__getitem__(self, path), tgt=CAD))
             else:
                 dict.__setitem__(self, path, CAD())
-            dict.__getitem__(self, path).__setitem__(key, value)
-
+            dict.__getitem__(self, path).__setitem__(rest, value)
         else:
-            dict.__setitem__(self, key, value)
+            dict.__setitem__(self, full_key, value)
 
-        if key in myself['subscriptions'] and len(myself['subscriptions'][key]):
-            self.__notify__(key, value)
+        self.__notify__(full_key, value)
 
     def __myself__(self, me, params=None):
-        """Return (or create) the CAD class-level metadata entry for instance *me*."""
+        """Return (or create) the CAD class-level metadata entry for instance *me*.
+
+        The entry is dropped when *me* is garbage-collected, so a later object that
+        reuses the same ``id`` does not inherit its callbacks or persistence.
+        """
         my_id = id(me)
         if my_id not in CAD.meta:
             CAD.meta[my_id] = AD(CAD.meta.default)
+            weakref.finalize(me, dict.pop, CAD.meta, str(my_id), None)
             if params and isinstance(params, (dict, AD, CAD)):
                 CAD.meta[my_id].update(params)
         return CAD.meta[my_id]
 
     def __notify__(self, key, value):
         """Invoke registered callbacks for *key* and the ``any`` wildcard."""
-        myself = self.__myself__(self)
+        subscriptions = self.__myself__(self)['subscriptions']
         for k in [any, key]:
-            if k in myself['subscriptions']:
-                for cb in myself['subscriptions'][k]:
-                    if hasattr(cb, '__call__'):
-                        cb(*(key, value))
+            for cb in list(dict.get(subscriptions, k, [])):
+                if callable(cb):
+                    cb(key, value)
 
     @staticmethod
     def _ckvSig(rec):
@@ -985,34 +988,37 @@ class CAD(AD):
 
     def delete(self, key):
         """Delete *key*, normalizing slashes to dots."""
-        key = key.replace('/', '.')
-        super().delete(key)
+        self.__delitem__(key)
 
     def get(self, key, default=None):
         """Return the value for *key* (slash-normalized), or *default*."""
-        key = key.replace('/', '.')
-        super().get(key, default=default)
+        return super().get(CAD._norm_key(key), default=default)
 
     def put(self, key, value):
         """Set *key* to *value*, normalizing slashes to dots."""
-        key = key.replace('/', '.')
-        super().__setitem__(key, value)
+        self.__setitem__(key, value)
+
+    @staticmethod
+    def _subscription_key(key_path):
+        """Return the subscriptions key for *key_path*: ``any`` as-is, paths dot-normalized."""
+        return key_path if key_path is any else CAD._norm_key(key_path)
 
     def register_callback(self, cb, key_path):
-        """Register callable *cb* to be invoked when *key_path* is set."""
-        myself = self.__myself__(self)
-        if key_path not in myself['subscriptions']:
-            myself['subscriptions'][key_path] = [cb]
-        elif cb not in myself['subscriptions'][key_path]:
-            myself['subscriptions'][key_path].append(cb)
+        """Register callable *cb* to be invoked as ``cb(key, value)`` when *key_path* is set.
+
+        *key_path* may use ``/`` or ``.`` separators. Pass ``any`` to be called for every key.
+        """
+        subscriptions = self.__myself__(self)['subscriptions']
+        callbacks = dict.setdefault(subscriptions, CAD._subscription_key(key_path), [])
+        if cb not in callbacks:
+            callbacks.append(cb)
 
     def remove_callback(self, key_path, cb):
         """Remove *cb* from the subscriber list for *key_path*."""
-        myself = self.__myself__(self)
-        if myself:
-            if key_path in myself['subscriptions']:
-                if cb in myself['subscriptions']:
-                    myself['subscriptions'][key_path].remove(cb)
+        subscriptions = self.__myself__(self)['subscriptions']
+        callbacks = dict.get(subscriptions, CAD._subscription_key(key_path), [])
+        if cb in callbacks:
+            callbacks.remove(cb)
 
     def replace(self, replacement):
         """Clear all data and replace with *replacement*."""
@@ -1160,12 +1166,12 @@ class CAD(AD):
         for key, value in [i for i in filter(None, items) if len(i) == 2]:
             if hasattr(value, 'items') and len(value):
                 for sk, sv in value.items():
-                    super().__setitem__(f'{key}.{sk}', sv)
+                    self.__setitem__(f'{key}.{sk}', sv)
             elif hasattr(value, 'keys') and len(value):
                 for sk in value.keys():
-                    super().__setitem__(f'{key}.{sk}', value[sk])
+                    self.__setitem__(f'{key}.{sk}', value[sk])
             else:
-                super().__setitem__(key, value)
+                self.__setitem__(key, value)
 
 
 ConsulAD = CAD
