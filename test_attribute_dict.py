@@ -321,6 +321,67 @@ class TestADGetSet:
         assert isinstance(d["a"], AD)
 
 
+class TestADMissingPath:
+    """Item reads are plain dict lookups; only misses reach __missing__."""
+
+    def test_getitem_is_dicts(self):
+        # Overriding __getitem__ would put a Python call on every read.
+        assert AD.__getitem__ is dict.__getitem__
+        assert CAD.__getitem__ is dict.__getitem__
+
+    def test_non_str_keys(self):
+        d = AD({"1": "one", "a": {"b": 2}})
+        assert d[1] == "one"
+        assert d[b"a.b"] == 2
+        with pytest.raises(KeyError):
+            _ = d[2]
+        with pytest.raises(KeyError):
+            _ = d[b"missing"]
+
+    @pytest.mark.parametrize("key", ["a..b", "a.", ".a", "a.missing", "s.x", "l.0", "a.b.c"])
+    def test_bad_paths_raise_keyerror(self, key):
+        d = AD({"a": {"b": 1}, "s": 5, "l": [{"x": 1}]})
+        with pytest.raises(KeyError):
+            _ = d[key]
+
+    def test_getattr_paths(self):
+        d = AD({"a": {"b": 1}})
+        assert getattr(d, "a.b") == 1
+        assert getattr(d, "a.missing", 7) == 7
+        assert not hasattr(d, "zz")
+        with pytest.raises(AttributeError):
+            _ = d.zz
+
+    def test_setattr_converts_dicts(self):
+        d = AD()
+        d.n = {"p": {"q": 1}}
+        assert type(d.n) is AD
+        assert type(d.n.p) is AD
+
+    def test_dotted_set_keeps_existing_node(self):
+        d = AD({"a": {"b": 1}})
+        node = d.a
+        d["a.c"] = 2
+        assert d.a is node
+        assert d.as_dict() == {"a": {"b": 1, "c": 2}}
+
+    def test_dotted_set_replaces_scalar(self):
+        d = AD({"s": 5})
+        d["s.x"] = 1
+        assert d.as_dict() == {"s": {"x": 1}}
+
+    def test_cad_child_in_ad(self):
+        seen = []
+        c = CAD({"svc": {"db": {"host": "h"}}})
+        c.register_callback(lambda k, v: seen.append((k, v)), "x/y")
+        d = AD()
+        d["k"] = c
+        assert d.k is c
+        assert d["k.svc/db/host"] == "h"
+        d["k.x.y"] = 1
+        assert seen == [("x.y", 1)]
+
+
 class TestADContains:
     def test_top_level(self):
         d = AD({"a": 1})
@@ -793,6 +854,33 @@ class TestCADSlashNormalization:
     def test_double_dot_collapsed(self):
         d = CAD({"a": {"b": 1}})
         assert d["a..b"] == 1
+
+    def test_mixed_and_bytes_keys(self):
+        d = CAD({"svc": {"db": {"host": "h"}}})
+        assert d["svc.db/host"] == "h"
+        assert d[b"svc/db/host"] == "h"
+        assert dict(d["/svc/db/"]) == {"host": "h"}
+
+    @pytest.mark.parametrize("key", ["/", "", "missing", "svc/missing", "nope/x"])
+    def test_missing_raises_keyerror(self, key):
+        d = CAD({"svc": {"db": {"host": "h"}}})
+        with pytest.raises(KeyError):
+            _ = d[key]
+
+    def test_getattr_missing_raises(self):
+        with pytest.raises(AttributeError):
+            _ = CAD().missing
+
+    def test_setattr_notifies(self):
+        # CAD needs its own __setattr__ alias, or it would get AD.__setitem__.
+        seen = []
+        d = CAD()
+        d.register_callback(lambda k, v: seen.append((k, v)), "a")
+        d.a = 1
+        assert seen == [("a", 1)]
+        assert type(d) is CAD
+        d.z = {"y": 1}
+        assert type(d.z) is CAD
 
 
 class TestCADCallbacks:

@@ -402,26 +402,31 @@ class AD(dict):
     copy = __deepcopy__
 
     def __getattr__(self, key):
-        """Attribute access delegating to ``__getitem__``."""
+        """Attribute access delegating to item access."""
         try:
-            return self.__getitem__(key)
-        except:
-            raise AttributeError(key)
+            return self[key]
+        except KeyError:
+            raise AttributeError(key) from None
 
-    def __getitem__(self, key):
-        """Get *key*, supporting dot-separated nested paths (e.g. ``"a.b.c"``)."""
+    def __missing__(self, key):
+        """Resolve keys a plain lookup missed: bytes, non-str and dotted paths.
+
+        Stored keys are always str with no ``.``, so ``d["a"]`` is a C-level dict hit and
+        only ``d[b"a"]``, ``d[1]`` and ``d["a.b"]`` reach here.
+        """
+        if type(key) is str:
+            if '.' not in key:
+                raise KeyError(key)
+            k = key
+        else:
+            k = key.decode() if isinstance(key, bytes) else str(key)
         try:
-            if isinstance(key, bytes):
-                key = key.decode()
-            else:
-                key = str(key)
-            if '.' in key:
-                path, key = key.split('.', 1)
-                return dict.__getitem__(self, path)[key]
-            else:
-                return dict.__getitem__(self, key)
-        except:
-            raise KeyError(key)
+            node = self
+            for seg in k.split('.'):
+                node = node[seg]
+            return node
+        except Exception:
+            raise KeyError(key) from None
 
     def __hash__(self):
         """Return identity-based hash so AD instances can be used in sets."""
@@ -432,31 +437,25 @@ class AD(dict):
         for k in self.keys():
             yield k
 
-    def __setattr__(self, key, value):
-        """Attribute assignment delegating to ``__setitem__``."""
-        self.__setitem__(key, value)
-
     def __setitem__(self, key, value):
         """Set *key* to *value*, supporting dot-separated nested paths.
 
         Intermediate AD nodes are created automatically when setting nested keys.
         Plain dicts encountered along the path are converted to AD instances.
         """
-        if isinstance(key, bytes):
-            key = key.decode()
-        else:
-            key = str(key)
+        if type(key) is not str:
+            key = key.decode() if isinstance(key, bytes) else str(key)
         if "." in key:
-            path, key = key.split(".", 1)
-            if isinstance(dict.setdefault(self, path, AD()), (AD, dict)):
-                if isinstance(dict.__getitem__(self, path), dict):
-                    dict.__setitem__(self, path,  _to_x(dict.__getitem__(self, path), tgt=AD))
-            else:
-                dict.__setitem__(self, path, AD())
-            dict.__getitem__(self, path).__setitem__(key, value)
+            path, rest = key.split(".", 1)
+            node = dict.get(self, path)
+            if not isinstance(node, AD):
+                node = _to_x(node, tgt=AD) if isinstance(node, dict) else AD()
+                dict.__setitem__(self, path, node)
+            node[rest] = value
         else:
-            value = _to_x(value, tgt=AD)
-            dict.__setitem__(self, key, value)
+            dict.__setitem__(self, key, _to_x(value, tgt=AD))
+
+    __setattr__ = __setitem__
 
     def __setstate__(self, state):
         """Unpickle support: restore state from *state* dict."""
@@ -913,28 +912,21 @@ class CAD(AD):
         except KeyError:
             pass
 
-    def __getattr__(self, key):
-        """Attribute access delegating to ``__getitem__``."""
+    def __missing__(self, key):
+        """Resolve keys a plain lookup missed, normalizing slashes to dots."""
         try:
-            return self.__getitem__(key)
-        except:
-            raise AttributeError(key)
-
-    def __getitem__(self, key):
-        """Get *key*, normalizing slashes to dots for path-style access."""
-        try:
-            key = CAD._norm_key(key)
-            if '.' in key:
-                path, key = key.split('.', 1)
-                return dict.__getitem__(self, path)[key]
-            else:
-                return dict.__getitem__(self, key)
-        except:
+            norm = CAD._norm_key(key)
+        except Exception:
+            raise KeyError(key) from None
+        if norm == key and '.' not in norm:
             raise KeyError(key)
-
-    def __setattr__(self, key, value):
-        """Attribute assignment delegating to ``__setitem__``."""
-        self.__setitem__(key, value)
+        try:
+            node = self
+            for seg in norm.split('.'):
+                node = node[seg]
+            return node
+        except Exception:
+            raise KeyError(key) from None
 
     def __setitem__(self, key, value):
         """Set *key* to *value*, normalizing slashes to dots and notifying subscribers.
@@ -956,6 +948,8 @@ class CAD(AD):
             dict.__setitem__(self, full_key, value)
 
         self.__notify__(full_key, value)
+
+    __setattr__ = __setitem__
 
     def __myself__(self, me, params=None):
         """Return (or create) the CAD class-level metadata entry for instance *me*.

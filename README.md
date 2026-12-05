@@ -231,6 +231,28 @@ This happens however the key gets in: the constructor, `update()`, assignment, `
 Encode such keys before you use them, for example `ip.replace(".", "_")`, or keep them as
 values in a list of records: `[{"ip": "10.0.0.1", "role": "web"}]`.
 
+## Performance
+
+Nanoseconds per access with 10,000 keys spread evenly over nesting levels 0 to 8, best of
+7, Python 3.14 on an Apple M3 Max. The 1.0.2 columns are the release before the access fast
+path. For scale, `d['a']['b']` on a plain nested `dict` takes 100 ns on the same data.
+
+| Operation | AD | AD 1.0.2 | CAD | CAD 1.0.2 |
+|---|---:|---:|---:|---:|
+| get `d['a']['b']` | 122 | 497 | 127 | 1740 |
+| get `d['a.b']` | 355 | 825 | 834 | 2896 |
+| get `d.a.b` | 323 | 759 | 336 | 2044 |
+| get `o.a.b`, where `o.__dict__` is an `AD` or `CAD` | 291 | 635 | 303 | 1650 |
+| set `d['a']['b'] = v` | 378 | 705 | 1457 | 2785 |
+| set `d['a.b'] = v` | 1083 | 3190 | 8201 | 8070 |
+| set `d.a.b = v` | 513 | 889 | 1594 | 2948 |
+| build from a plain dict (ms) | 10 | 11 | 199 | 303 |
+
+Chained item access, `d['a']['b']`, is the fastest read: each step is a plain dict lookup.
+A dotted key is parsed on every read, and attribute access adds one Python call per level.
+`CAD` sets cost more than `AD` sets because each one normalizes the key and checks for
+callbacks.
+
 ## Known issues
 
 - `CAD` S3 loading never loads: `s3_load()` reads the wrong config keys and returns, rather
